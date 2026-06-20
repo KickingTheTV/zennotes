@@ -3983,45 +3983,94 @@ export const useStore = create<Store>((set, get) => {
       await get().refreshAssets()
       return
     }
-    await Promise.all([
-      get().refreshNotes(),
-      ev.scope === 'vault-settings'
-        ? window.zen
-            .getVaultSettings()
-            .then((settings) => {
-              set({ vaultSettings: normalizeVaultSettings(settings) })
-            })
-            .catch((err) => {
-              console.error('refresh vault settings failed', err)
-            })
-        : Promise.resolve()
-    ])
-    const state = get()
+    // vault-settings changed on disk — re-list (a vault.json edit can affect
+    // folder metadata) and re-pull settings. Off the typing hot path.
+    if (ev.scope === 'vault-settings') {
+      await Promise.all([
+        get().refreshNotes(),
+        window.zen
+          .getVaultSettings()
+          .then((settings) => {
+            set({ vaultSettings: normalizeVaultSettings(settings) })
+          })
+          .catch((err) => {
+            console.error('refresh vault settings failed', err)
+          })
+      ])
+      return
+    }
 
-    if (ev.scope === 'vault-settings') return
-
-    // A record "page" note changed on disk — re-sync any open database that
-    // links to it so the Table's page icon (empty vs has-content) updates. The
+    // Everything below is a note event (assets/databases/folders/comments
+    // returned above). Keep an open Tasks tab and any record-page database in
+    // sync for this one path — cheap, and needed for our own writes too. The
     // page note needn't be open in a pane; the database tab is what shows it.
-    for (const [csvPath, dbDoc] of Object.entries(state.databases)) {
-      if (dbDoc.pages && Object.values(dbDoc.pages).includes(ev.path)) {
-        void get().syncDatabaseFromDisk(csvPath)
+    const syncOpenAuxViews = async (): Promise<void> => {
+      const state = get()
+      for (const [csvPath, dbDoc] of Object.entries(state.databases)) {
+        if (dbDoc.pages && Object.values(dbDoc.pages).includes(ev.path)) {
+          void get().syncDatabaseFromDisk(csvPath)
+        }
+      }
+      if (hasTasksViewOpen(state)) {
+        if (ev.kind === 'unlink') {
+          set((s) => ({
+            vaultTasks: s.vaultTasks.filter((t) => t.sourcePath !== ev.path)
+          }))
+        } else {
+          await get().rescanTasksForPath(ev.path)
+        }
       }
     }
 
-    // Keep an open Tasks tab in sync as files change externally or via our own
-    // writes — cheap per-path rescans instead of walking the whole vault. This
-    // also covers inactive Tasks tabs so returning to Kanban doesn't show stale
-    // cards from the last time the tab was focused.
-    if (hasTasksViewOpen(state)) {
-      if (ev.kind === 'unlink') {
-        set((s) => ({
-          vaultTasks: s.vaultTasks.filter((t) => t.sourcePath !== ev.path)
-        }))
-      } else {
-        await get().rescanTasksForPath(ev.path)
+    // CONTENT changes are the typing hot path. Our own debounced saves echo
+    // back through the watcher, but persistNote has already synced both the
+    // editor buffer and this note's notes[] metadata — so a full refreshNotes()
+    // (a whole-vault re-list + re-serialize of every note's meta) is redundant
+    // here and is exactly what makes typing lag in large vaults. Do work
+    // proportional to the single changed file instead.
+    // See docs/plans/2026-06-20-001-fix-typing-lag-vault-rescan-plan.md
+    if (ev.kind === 'change') {
+      // The watcher event carries no body, so the only way to tell our own
+      // write's echo from a genuine external edit is to read the one changed
+      // file and compare. (Suppressing the echo at the source — the main
+      // process — is the Option B follow-up.)
+      const content = await window.zen.readNote(ev.path).catch(() => null)
+      // Note may have been moved/removed in the same tick — nothing to do.
+      if (!content) return
+      const isSelfWriteEcho = lastWrittenByPath.get(ev.path) === content.body
+      await syncOpenAuxViews()
+      if (isSelfWriteEcho) {
+        // Make the marker one-shot: clear it so a *later* external edit that
+        // restores this exact body is still honored, and so the map can't grow
+        // unbounded across a session. persistNote already synced buffer + meta.
+        lastWrittenByPath.delete(ev.path)
+        return
       }
+      // Genuine external change to a single note. U2 replaces this full refresh
+      // with a targeted single-note patch; for now keep the existing behavior.
+      await get().refreshNotes()
+      const open = findLeavesContaining(get().paneLayout, ev.path).length > 0
+      if (!open) return
+      set((s) => {
+        const existing = s.noteContents[ev.path]
+        // Ignore noise — only push when disk differs from our buffer.
+        if (existing && existing.body === content.body) return s
+        const contents = { ...s.noteContents, [ev.path]: content }
+        const dirty = { ...s.noteDirty, [ev.path]: false }
+        return {
+          noteContents: contents,
+          noteDirty: dirty,
+          ...activeFieldsFrom(s.paneLayout, s.activePaneId, contents, dirty)
+        }
+      })
+      return
     }
+
+    // add / unlink — the file SET changed, so a full re-list is correct (and
+    // these are rare, off the hot path).
+    await get().refreshNotes()
+    await syncOpenAuxViews()
+    const state = get()
 
     // Only react when the path is actually open somewhere.
     const open = findLeavesContaining(state.paneLayout, ev.path).length > 0
@@ -4047,31 +4096,6 @@ export const useStore = create<Store>((set, get) => {
         }
       })
       return
-    }
-
-    if (ev.kind === 'change') {
-      try {
-        const content = await window.zen.readNote(ev.path)
-        // Drop the watcher echo of our own writes. Without this, an
-        // edit made between save-completion and echo-arrival gets
-        // overwritten with the older disk body and the user sees
-        // their last keystroke (often Enter) reverted.
-        if (lastWrittenByPath.get(ev.path) === content.body) return
-        set((s) => {
-          const existing = s.noteContents[ev.path]
-          // Ignore noise — only push when disk differs from our buffer.
-          if (existing && existing.body === content.body) return s
-          const contents = { ...s.noteContents, [ev.path]: content }
-          const dirty = { ...s.noteDirty, [ev.path]: false }
-          return {
-            noteContents: contents,
-            noteDirty: dirty,
-            ...activeFieldsFrom(s.paneLayout, s.activePaneId, contents, dirty)
-          }
-        })
-      } catch {
-        /* ignore — note may have been moved in the same tick */
-      }
     }
   },
 

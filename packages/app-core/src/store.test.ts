@@ -139,6 +139,96 @@ describe('tasks cache freshness', () => {
   })
 })
 
+describe('applyChange — self-write echoes do not trigger a full vault rescan (U1)', () => {
+  // Open `inbox/Note.md` with `diskBody` on disk and in the editor buffer, so
+  // updateNoteBody/persistNote have a buffer to mutate. Returns the zen mocks
+  // so tests can assert on / re-point them.
+  async function openSeededNote(
+    diskBody: string,
+    overrides: Record<string, unknown> = {}
+  ) {
+    const note = makeNote(diskBody)
+    const listNotes = vi.fn().mockResolvedValue([note])
+    const readNote = vi.fn().mockResolvedValue(note)
+    const writeNote = vi
+      .fn()
+      .mockImplementation(async (_path: string, body: string) => makeNote(body))
+    installZen({ listNotes, readNote, writeNote, ...overrides })
+    const { useStore } = await loadStore()
+    useStore.setState({ notes: [note] })
+    await useStore.getState().selectNote('inbox/Note.md')
+    return { useStore, listNotes, readNote, writeNote }
+  }
+
+  const change = {
+    kind: 'change' as const,
+    path: 'inbox/Note.md',
+    folder: 'inbox' as const,
+    scope: 'content' as const
+  }
+
+  it('skips refreshNotes when a change event echoes our own debounced save', async () => {
+    const { useStore, listNotes, readNote } = await openSeededNote('hello')
+    useStore.getState().updateNoteBody('inbox/Note.md', 'hello edited')
+    await useStore.getState().persistNote('inbox/Note.md') // lastWritten = 'hello edited'
+    listNotes.mockClear()
+    readNote.mockResolvedValue(makeNote('hello edited')) // disk now matches our write
+    await useStore.getState().applyChange(change)
+    expect(listNotes).not.toHaveBeenCalled()
+  })
+
+  it('does not revert the buffer when the user keeps typing after a save', async () => {
+    const { useStore, listNotes, readNote } = await openSeededNote('hello')
+    useStore.getState().updateNoteBody('inbox/Note.md', 'saved body')
+    await useStore.getState().persistNote('inbox/Note.md') // lastWritten = 'saved body'
+    useStore.getState().updateNoteBody('inbox/Note.md', 'saved body + more') // buffer diverges
+    listNotes.mockClear()
+    readNote.mockResolvedValue(makeNote('saved body')) // echo carries our (older) write
+    await useStore.getState().applyChange(change)
+    expect(listNotes).not.toHaveBeenCalled()
+    expect(useStore.getState().noteContents['inbox/Note.md']?.body).toBe('saved body + more')
+  })
+
+  it('still rescans an open Tasks tab on a self-write change without re-listing the vault', async () => {
+    const scanTasksForPath = vi.fn().mockResolvedValue([makeTask('fresh')])
+    const { useStore, listNotes, readNote } = await openSeededNote('hello', {
+      scanTasksForPath
+    })
+    const paneId = useStore.getState().activePaneId
+    await useStore.getState().openNoteInPane(paneId, TASKS_TAB_PATH)
+    useStore.getState().updateNoteBody('inbox/Note.md', 'hi')
+    await useStore.getState().persistNote('inbox/Note.md') // lastWritten = 'hi'
+    readNote.mockResolvedValue(makeNote('hi')) // disk matches our write → echo
+    scanTasksForPath.mockClear()
+    listNotes.mockClear()
+    await useStore.getState().applyChange(change)
+    expect(listNotes).not.toHaveBeenCalled()
+    expect(scanTasksForPath).toHaveBeenCalledWith('inbox/Note.md')
+  })
+
+  it('clears the one-shot marker so a later identical external edit is still honored', async () => {
+    const { useStore, listNotes, readNote } = await openSeededNote('hello')
+    useStore.getState().updateNoteBody('inbox/Note.md', 'v1')
+    await useStore.getState().persistNote('inbox/Note.md') // lastWritten = 'v1'
+    readNote.mockResolvedValue(makeNote('v1')) // disk = 'v1'
+    await useStore.getState().applyChange(change) // echo consumed; marker cleared
+    listNotes.mockClear()
+    // A later external edit restores exactly 'v1'. The marker is cleared, so it
+    // must not be silently dropped — U1 routes external changes through a refresh.
+    await useStore.getState().applyChange(change)
+    expect(listNotes).toHaveBeenCalled()
+  })
+
+  it('regression: add events still trigger a full refresh (file set changed)', async () => {
+    const { useStore, listNotes } = await openSeededNote('hello')
+    listNotes.mockClear()
+    await useStore
+      .getState()
+      .applyChange({ kind: 'add', path: 'inbox/New.md', folder: 'inbox' })
+    expect(listNotes).toHaveBeenCalled()
+  })
+})
+
 describe('daily note patterns', () => {
   it('creates daily notes using the configured directory and title patterns', async () => {
     const created = {
