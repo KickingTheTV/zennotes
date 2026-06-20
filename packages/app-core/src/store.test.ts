@@ -6,6 +6,13 @@ import { databaseTabPath } from '@shared/databases'
 import { assetTabPath } from './lib/asset-tabs'
 import { findLeaf, type PaneLayout, type PaneLeaf } from './lib/pane-layout'
 
+// Stub only recordRendererPerf so U3 can assert the refresh perf timers never
+// fire during a typing burst; keep the rest of the module real.
+vi.mock('./lib/perf', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./lib/perf')>()
+  return { ...actual, recordRendererPerf: vi.fn() }
+})
+
 function makeTask(content: string, taskIndex = 0): VaultTask {
   return {
     id: `inbox/Note.md#${taskIndex}`,
@@ -314,6 +321,64 @@ describe('applyChange — external single-note changes patch in place, no re-lis
     await useStore
       .getState()
       .applyChange({ ...change, path: 'inbox/NotYetIndexed.md' })
+    expect(listNotes).toHaveBeenCalled()
+  })
+})
+
+describe('applyChange — typing burst issues no full vault re-list (U3)', () => {
+  const change = {
+    kind: 'change' as const,
+    path: 'inbox/Note.md',
+    folder: 'inbox' as const,
+    scope: 'content' as const
+  }
+
+  async function seedLargeVault(count: number) {
+    const edited = makeNote('start') // inbox/Note.md
+    const others = Array.from({ length: count }, (_, i) => ({
+      ...makeNote(`body ${i}`),
+      path: `inbox/n${i}.md`,
+      title: `n${i}`
+    }))
+    const notes = [edited, ...others]
+    const listNotes = vi.fn().mockResolvedValue(notes)
+    const readNote = vi.fn().mockResolvedValue(edited)
+    const writeNote = vi
+      .fn()
+      .mockImplementation(async (_path: string, body: string) => makeNote(body))
+    installZen({ listNotes, readNote, writeNote })
+    const { useStore } = await loadStore()
+    const { recordRendererPerf } = await import('./lib/perf')
+    useStore.setState({ notes })
+    await useStore.getState().selectNote('inbox/Note.md')
+    return { useStore, listNotes, readNote, recordRendererPerf }
+  }
+
+  it('a sustained edit/save/echo burst over a large vault never re-lists or records refresh perf', async () => {
+    const { useStore, listNotes, readNote, recordRendererPerf } = await seedLargeVault(250)
+    listNotes.mockClear()
+    vi.mocked(recordRendererPerf).mockClear()
+
+    for (let i = 0; i < 12; i++) {
+      const body = `edit ${i}`
+      useStore.getState().updateNoteBody('inbox/Note.md', body)
+      await useStore.getState().persistNote('inbox/Note.md') // lastWritten = body
+      readNote.mockResolvedValue(makeNote(body)) // watcher echo carries our write
+      await useStore.getState().applyChange(change)
+    }
+
+    expect(listNotes).not.toHaveBeenCalled()
+    const perfEvents = vi.mocked(recordRendererPerf).mock.calls.map((c) => c[0])
+    expect(perfEvents).not.toContain('store.refreshNotes.fetch')
+    expect(perfEvents).not.toContain('store.refreshNotes.apply')
+  })
+
+  it('sanity floor: a single add event in the same harness still triggers a full refresh', async () => {
+    const { useStore, listNotes } = await seedLargeVault(50)
+    listNotes.mockClear()
+    await useStore
+      .getState()
+      .applyChange({ kind: 'add', path: 'inbox/Added.md', folder: 'inbox' })
     expect(listNotes).toHaveBeenCalled()
   })
 })
