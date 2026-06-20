@@ -4046,9 +4046,24 @@ export const useStore = create<Store>((set, get) => {
         lastWrittenByPath.delete(ev.path)
         return
       }
-      // Genuine external change to a single note. U2 replaces this full refresh
-      // with a targeted single-note patch; for now keep the existing behavior.
-      await get().refreshNotes()
+      // Genuine external change to a single note. Patch just this note's
+      // metadata entry instead of re-listing the whole vault.
+      if (get().notes.some((n) => n.path === ev.path)) {
+        // Mirror persistNote's single-note patch. Strip the body so notes[]
+        // entries stay pure NoteMeta; render-time sort (NoteList) handles any
+        // reordering, and manual order is preserved by the in-place replace.
+        set((s) => {
+          const { body: _body, ...meta } = content
+          void _body
+          return {
+            notes: s.notes.map((n) => (n.path === ev.path ? { ...n, ...meta } : n))
+          }
+        })
+      } else {
+        // Not indexed yet (a change racing ahead of its add) — fall back to a
+        // full refresh so the note appears in the list.
+        await get().refreshNotes()
+      }
       const open = findLeavesContaining(get().paneLayout, ev.path).length > 0
       if (!open) return
       set((s) => {

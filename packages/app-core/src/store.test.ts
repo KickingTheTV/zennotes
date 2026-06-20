@@ -145,8 +145,10 @@ describe('applyChange — self-write echoes do not trigger a full vault rescan (
   // so tests can assert on / re-point them.
   async function openSeededNote(
     diskBody: string,
-    overrides: Record<string, unknown> = {}
+    overrides: Record<string, unknown> = {},
+    opts: { open?: boolean } = {}
   ) {
+    const { open = true } = opts
     const note = makeNote(diskBody)
     const listNotes = vi.fn().mockResolvedValue([note])
     const readNote = vi.fn().mockResolvedValue(note)
@@ -156,7 +158,7 @@ describe('applyChange — self-write echoes do not trigger a full vault rescan (
     installZen({ listNotes, readNote, writeNote, ...overrides })
     const { useStore } = await loadStore()
     useStore.setState({ notes: [note] })
-    await useStore.getState().selectNote('inbox/Note.md')
+    if (open) await useStore.getState().selectNote('inbox/Note.md')
     return { useStore, listNotes, readNote, writeNote }
   }
 
@@ -213,10 +215,15 @@ describe('applyChange — self-write echoes do not trigger a full vault rescan (
     readNote.mockResolvedValue(makeNote('v1')) // disk = 'v1'
     await useStore.getState().applyChange(change) // echo consumed; marker cleared
     listNotes.mockClear()
-    // A later external edit restores exactly 'v1'. The marker is cleared, so it
-    // must not be silently dropped — U1 routes external changes through a refresh.
+    // A later external edit restores exactly 'v1' but with newer metadata. The
+    // marker is cleared, so it must not be silently dropped — it is honored via
+    // the targeted patch (no full re-list).
+    readNote.mockResolvedValue({ ...makeNote('v1'), updatedAt: 777 })
     await useStore.getState().applyChange(change)
-    expect(listNotes).toHaveBeenCalled()
+    expect(listNotes).not.toHaveBeenCalled()
+    expect(
+      useStore.getState().notes.find((n) => n.path === 'inbox/Note.md')?.updatedAt
+    ).toBe(777)
   })
 
   it('regression: add events still trigger a full refresh (file set changed)', async () => {
@@ -225,6 +232,88 @@ describe('applyChange — self-write echoes do not trigger a full vault rescan (
     await useStore
       .getState()
       .applyChange({ kind: 'add', path: 'inbox/New.md', folder: 'inbox' })
+    expect(listNotes).toHaveBeenCalled()
+  })
+})
+
+describe('applyChange — external single-note changes patch in place, no re-list (U2)', () => {
+  // Seed `inbox/Note.md` in the index (and optionally open it), with no prior
+  // self-write so applyChange treats the next change as external.
+  async function seedIndexed(
+    indexedBody: string,
+    { open = false }: { open?: boolean } = {}
+  ) {
+    const note = makeNote(indexedBody)
+    const listNotes = vi.fn().mockResolvedValue([note])
+    const readNote = vi.fn().mockResolvedValue(note)
+    installZen({ listNotes, readNote })
+    const { useStore } = await loadStore()
+    useStore.setState({ notes: [note] })
+    if (open) await useStore.getState().selectNote('inbox/Note.md')
+    listNotes.mockClear()
+    return { useStore, listNotes, readNote }
+  }
+
+  const change = {
+    kind: 'change' as const,
+    path: 'inbox/Note.md',
+    folder: 'inbox' as const,
+    scope: 'content' as const
+  }
+
+  it('patches an OPEN note in place: sidebar meta + editor buffer, no re-list', async () => {
+    const { useStore, listNotes, readNote } = await seedIndexed('original', { open: true })
+    readNote.mockResolvedValue({
+      ...makeNote('updated'),
+      title: 'Updated Title',
+      excerpt: 'updated'
+    })
+    await useStore.getState().applyChange(change)
+    expect(listNotes).not.toHaveBeenCalled()
+    const entry = useStore.getState().notes.find((n) => n.path === 'inbox/Note.md')
+    expect(entry?.title).toBe('Updated Title')
+    expect(entry?.excerpt).toBe('updated')
+    expect(useStore.getState().noteContents['inbox/Note.md']?.body).toBe('updated')
+    expect(useStore.getState().noteDirty['inbox/Note.md']).toBe(false)
+  })
+
+  it('patches a CLOSED note in the sidebar without creating a buffer or re-listing', async () => {
+    const { useStore, listNotes, readNote } = await seedIndexed('original', { open: false })
+    readNote.mockResolvedValue({ ...makeNote('updated'), title: 'Updated' })
+    await useStore.getState().applyChange(change)
+    expect(listNotes).not.toHaveBeenCalled()
+    expect(
+      useStore.getState().notes.find((n) => n.path === 'inbox/Note.md')?.title
+    ).toBe('Updated')
+    expect(useStore.getState().noteContents['inbox/Note.md']).toBeUndefined()
+  })
+
+  it('updates mtime in place so sorted views can reorder (render-time sort)', async () => {
+    const { useStore, listNotes, readNote } = await seedIndexed('original')
+    readNote.mockResolvedValue({ ...makeNote('original'), updatedAt: 12345 })
+    await useStore.getState().applyChange(change)
+    expect(listNotes).not.toHaveBeenCalled()
+    expect(
+      useStore.getState().notes.find((n) => n.path === 'inbox/Note.md')?.updatedAt
+    ).toBe(12345)
+  })
+
+  it('swallows a read failure (note moved in the same tick) without crashing or re-listing', async () => {
+    const { useStore, listNotes, readNote } = await seedIndexed('original')
+    const before = useStore.getState().notes
+    readNote.mockRejectedValue(new Error('gone'))
+    await expect(useStore.getState().applyChange(change)).resolves.toBeUndefined()
+    expect(listNotes).not.toHaveBeenCalled()
+    expect(useStore.getState().notes).toBe(before)
+  })
+
+  it('falls back to a full refresh when the changed note is not yet indexed', async () => {
+    const { useStore, listNotes, readNote } = await seedIndexed('original')
+    readNote.mockResolvedValue(makeNote('appeared'))
+    listNotes.mockClear()
+    await useStore
+      .getState()
+      .applyChange({ ...change, path: 'inbox/NotYetIndexed.md' })
     expect(listNotes).toHaveBeenCalled()
   })
 })
