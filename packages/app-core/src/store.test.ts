@@ -215,6 +215,22 @@ describe('applyChange — self-write echoes do not trigger a full vault rescan (
     expect(scanTasksForPath).toHaveBeenCalledWith('inbox/Note.md')
   })
 
+  it('re-syncs an open database whose record-page note changed, on a self-write', async () => {
+    const { useStore, listNotes, readNote } = await openSeededNote('hello')
+    const syncDatabaseFromDisk = vi.fn().mockResolvedValue(undefined)
+    useStore.setState({
+      databases: { 'Projects.csv': { pages: { r1: 'inbox/Note.md' } } } as never,
+      syncDatabaseFromDisk: syncDatabaseFromDisk as never
+    })
+    useStore.getState().updateNoteBody('inbox/Note.md', 'hi')
+    await useStore.getState().persistNote('inbox/Note.md') // lastWritten = 'hi'
+    readNote.mockResolvedValue(makeNote('hi')) // disk matches our write → echo
+    listNotes.mockClear()
+    await useStore.getState().applyChange(change)
+    expect(listNotes).not.toHaveBeenCalled()
+    expect(syncDatabaseFromDisk).toHaveBeenCalledWith('Projects.csv')
+  })
+
   it('clears the one-shot marker so a later identical external edit is still honored', async () => {
     const { useStore, listNotes, readNote } = await openSeededNote('hello')
     useStore.getState().updateNoteBody('inbox/Note.md', 'v1')
