@@ -54,7 +54,43 @@ export function wikilinkHeadingAnchor(target: string): string | null {
   return target.slice(hash + 1).trim() || null
 }
 
-function resolveExplicitPath(notes: NoteRef[], target: string): NoteRef | null {
+/**
+ * Per-`notes`-array index for O(1) wikilink resolution. resolveWikilinkTarget is
+ * called heavily — per visible link per keystroke in the connections panel, and
+ * O(N) times inside backlinksForNote — and each call otherwise re-filtered every
+ * note and re-lowercased every title/path (O(N) with allocations, per call). The
+ * index is cached by the `notes` array identity (the store produces a fresh array
+ * on each change), so it is built once per vault snapshot and reused for every
+ * lookup until the next change. First-match-wins mirrors the prior Array.find.
+ */
+interface WikilinkIndex {
+  visible: NoteRef[]
+  byTitle: Map<string, NoteRef>
+  byPath: Map<string, NoteRef>
+}
+
+const wikilinkIndexCache = new WeakMap<object, WikilinkIndex>()
+
+function getWikilinkIndex(notes: readonly NoteRef[]): WikilinkIndex {
+  const cached = wikilinkIndexCache.get(notes as object)
+  if (cached) return cached
+  const visible: NoteRef[] = []
+  const byTitle = new Map<string, NoteRef>()
+  const byPath = new Map<string, NoteRef>()
+  for (const note of notes) {
+    if (note.folder === 'trash') continue
+    visible.push(note)
+    const titleKey = normalizeForCompare(note.title)
+    if (!byTitle.has(titleKey)) byTitle.set(titleKey, note)
+    const pathKey = normalizeForCompare(note.path)
+    if (!byPath.has(pathKey)) byPath.set(pathKey, note)
+  }
+  const index: WikilinkIndex = { visible, byTitle, byPath }
+  wikilinkIndexCache.set(notes as object, index)
+  return index
+}
+
+function resolveExplicitPath(index: WikilinkIndex, target: string): NoteRef | null {
   const normalized = normalizeSlashes(target.trim())
   if (!normalized) return null
 
@@ -69,11 +105,10 @@ function resolveExplicitPath(notes: NoteRef[], target: string): NoteRef | null {
   }
 
   if (!relPath) return null
-  const needle = normalizeForCompare(relPath)
-  return notes.find((note) => normalizeForCompare(note.path) === needle) ?? null
+  return index.byPath.get(normalizeForCompare(relPath)) ?? null
 }
 
-function resolvePathSuffix(notes: NoteRef[], target: string): NoteRef | null {
+function resolvePathSuffix(index: WikilinkIndex, target: string): NoteRef | null {
   const trimmed = stripMdExtension(normalizeSlashes(target.trim()))
     .replace(/^\/+/, '')
     .replace(/\/+$/, '')
@@ -81,7 +116,7 @@ function resolvePathSuffix(notes: NoteRef[], target: string): NoteRef | null {
 
   const suffix = normalizeForCompare(`/${trimmed}.md`)
   const exact = normalizeForCompare(`${trimmed}.md`)
-  const matches = notes.filter((note) => {
+  const matches = index.visible.filter((note) => {
     const path = normalizeForCompare(note.path)
     return path === exact || path.endsWith(suffix)
   })
@@ -92,15 +127,15 @@ export function resolveWikilinkTarget<T extends NoteRef>(notes: T[], target: str
   // `[[Doc#Heading]]` / `[[Doc^block]]` point at a spot inside Doc — resolve the
   // document, ignoring the anchor. (#196)
   const doc = stripWikilinkAnchor(target)
-  const visible = notes.filter((note) => note.folder !== 'trash')
+  const index = getWikilinkIndex(notes)
   if (isPathLikeWikilinkTarget(doc)) {
-    return (resolveExplicitPath(visible, doc) ??
-      resolvePathSuffix(visible, doc)) as T | null
+    return (resolveExplicitPath(index, doc) ??
+      resolvePathSuffix(index, doc)) as T | null
   }
 
   const needle = normalizeForCompare(stripMdExtension(doc))
   if (!needle) return null
-  return visible.find((note) => normalizeForCompare(note.title) === needle) ?? null
+  return (index.byTitle.get(needle) ?? null) as T | null
 }
 
 export function backlinksForNote<T extends NoteRef & Pick<NoteMeta, 'wikilinks'>>(

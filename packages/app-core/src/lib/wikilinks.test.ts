@@ -90,3 +90,26 @@ describe('leading-slash + anchor (#196 — [[/Untitled#test]])', () => {
     )
   })
 })
+
+describe('resolveWikilinkTarget — index cache keyed on the notes array', () => {
+  it('reflects a changed notes array (cache does not go stale across snapshots)', () => {
+    const v1 = [{ path: 'inbox/Alpha.md', title: 'Alpha', folder: 'inbox' as const }]
+    expect(resolveWikilinkTarget(v1, 'Alpha')?.path).toBe('inbox/Alpha.md')
+    // A new snapshot (new array identity, as the store produces on every change)
+    // where the same title now points at a different note must resolve fresh.
+    const v2 = [{ path: 'archive/Alpha.md', title: 'Alpha', folder: 'archive' as const }]
+    expect(resolveWikilinkTarget(v2, 'Alpha')?.path).toBe('archive/Alpha.md')
+    // The original snapshot still resolves to its own note (per-array index).
+    expect(resolveWikilinkTarget(v1, 'Alpha')?.path).toBe('inbox/Alpha.md')
+  })
+
+  it('excludes trashed notes and keeps first-match-wins for duplicate titles', () => {
+    const notes = [
+      { path: 'inbox/Dup.md', title: 'Dup', folder: 'inbox' as const },
+      { path: 'inbox/Dup-2.md', title: 'Dup', folder: 'inbox' as const },
+      { path: 'trash/Gone.md', title: 'Gone', folder: 'trash' as const }
+    ]
+    expect(resolveWikilinkTarget(notes, 'Dup')?.path).toBe('inbox/Dup.md')
+    expect(resolveWikilinkTarget(notes, 'Gone')).toBeNull()
+  })
+})
