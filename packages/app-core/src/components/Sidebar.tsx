@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   isArchiveViewActive,
   isAssetsViewActive,
@@ -379,6 +379,12 @@ function RootFolderDropTarget({
 export function Sidebar(): JSX.Element {
   const vault = useStore((s) => s.vault);
   const notes = useStore((s) => s.notes);
+  // Building the folder tree over a large vault is expensive (~tens of ms) and
+  // `notes` gets a new array reference on every debounced save while typing.
+  // Defer it so the tree rebuild runs at low priority and never blocks the
+  // keystrokes that follow a save (the "stutter on resume" in big vaults). The
+  // tree still updates (incl. modified-time re-sort) a beat later, off the hot path.
+  const deferredNotes = useDeferredValue(notes);
   const allFolders = useStore((s) => s.folders);
   const hasAssetsDir = useStore((s) => s.hasAssetsDir);
   const focusedPanel = useStore((s) => s.focusedPanel);
@@ -1023,6 +1029,9 @@ export function Sidebar(): JSX.Element {
   // separately.
   const trees = useMemo(() => {
     const startedAt = performance.now();
+    // Deferred snapshot (see deferredNotes above) so this build is interruptible
+    // and stays off the keystroke critical path.
+    const notes = deferredNotes;
     const ds = normalizeVaultSettings(vaultSettings);
     const dateNotePaths = new Set<string>();
     const dateFolderSubpaths = new Set<string>();
@@ -1093,7 +1102,7 @@ export function Sidebar(): JSX.Element {
       assets: assetFiles.length,
     });
     return next;
-  }, [notes, allFolders, assetFiles, vaultSettings]);
+  }, [deferredNotes, allFolders, assetFiles, vaultSettings]);
 
   // Resolve favorite keys to live notes/folders. Keys whose target no longer
   // exists (renamed away, deleted, trashed) are silently skipped — the Favorites
