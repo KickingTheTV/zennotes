@@ -24,9 +24,13 @@ export function StatusBar({ note }: { note: NoteContent }): JSX.Element {
     return { words: w, characters: c, minutes: m }
   }, [note.body])
 
+  // Backlinks depend only on this note's path and the set of notes — NOT on
+  // the body. Keying the memo on `note.path` (not the `note` object, which
+  // updateNoteBody recreates on every keystroke) keeps the O(N) backlink scan
+  // off the typing hot path; it recomputes only on note switch or vault change.
   const backlinks = useMemo(() => {
     return backlinksForNote(notes as NoteMeta[], note).length
-  }, [note, notes])
+  }, [note.path, notes])
 
   return (
     <div
